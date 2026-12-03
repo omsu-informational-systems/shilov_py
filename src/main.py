@@ -20,7 +20,7 @@ config = AppConfig.load()
 
 producer_adapter = KafkaProducerAdapter(config)
 register_use_case = RegisterServiceUseCase(publisher=producer_adapter, config=config)
-candle_use_case = ReceiveCandleUseCase()
+candle_use_case = ReceiveCandleUseCase(publisher=producer_adapter, config=config)
 
 consumer_adapter = KafkaConsumerAdapter(
     config=config,

@@ -94,7 +94,9 @@ class KafkaConsumerAdapter:
             startedAt=self.started_at,
             sentAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             processedCandles=getattr(self.candle_handler, "processed_candles", 0),
-            publishedRecommendations=0,
+            publishedRecommendations=getattr(
+                self.candle_handler, "published_recommendations", 0
+            ),
             lastProcessedSequenceNumber=getattr(
                 self.candle_handler, "last_sequence_number", None
             ),
