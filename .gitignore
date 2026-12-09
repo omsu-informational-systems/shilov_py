@@ -3,3 +3,6 @@
 .idea
 .env
 *.pyc
+platform
+tasks
+.opencode
