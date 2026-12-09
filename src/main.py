@@ -57,8 +57,10 @@ async def health_check():
     if consumer_adapter.error_details:
         broker_info["details"] = consumer_adapter.error_details
 
+    service_status = "UP" if broker_status == "UP" else "DEGRADED"
+
     return {
-        "status": "UP",
+        "status": service_status,
         "service": config.service_name,
         "version": config.app_version,
         "components": {
