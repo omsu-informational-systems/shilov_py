@@ -1,16 +1,14 @@
-import uuid
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import Enum
 from typing import Any
 
 
-def utc_now() -> str:
-    """Возвращает текущее время UTC в формате ISO 8601 с суффиксом Z."""
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+class DomainValidationError(ValueError):
+    """Ошибка нарушения инвариантов доменных сущностей."""
 
 
-class SignalType(str, Enum):
+class Signal(str, Enum):
     BUY = "BUY"
     SELL = "SELL"
     HOLD = "HOLD"
@@ -26,181 +24,150 @@ class RegistrationStatus(str, Enum):
     REJECTED = "REJECTED"
 
 
-@dataclass(frozen=True)
-class MessageEnvelope:
-    """
-    Единый JSON-конверт платформы для всех типов событий.
-    Присутствует во всех топиках без исключений.
-    """
+class SessionPhase(str, Enum):
+    OUTSIDE_MAIN_SESSION = "OUTSIDE_MAIN_SESSION"
+    MAIN_SESSION_WARMUP = "MAIN_SESSION_WARMUP"
+    MAIN_SESSION = "MAIN_SESSION"
+    FLATTEN = "FLATTEN"
 
-    eventType: str
-    producer: str
-    payload: dict[str, Any]
-    schemaVersion: str = "1.0"
-    eventId: str = field(default_factory=lambda: str(uuid.uuid4()))
-    occurredAt: str = field(default_factory=utc_now)
-    correlationId: str | None = None
-    causationId: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        """Преобразует конверт в словарь для сериализации в JSON."""
-        data = asdict(self)
-        if data["correlationId"] is None:
-            data["correlationId"] = self.eventId
-        return data
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "MessageEnvelope":
-        return cls(
-            eventId=data["eventId"],
-            eventType=data["eventType"],
-            schemaVersion=data.get("schemaVersion", "1.0"),
-            occurredAt=data["occurredAt"],
-            correlationId=data.get("correlationId"),
-            causationId=data.get("causationId"),
-            producer=data["producer"],
-            payload=data["payload"],
-        )
+def _require_non_empty(value: str, field_name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise DomainValidationError(f"Поле {field_name} должно быть непустой строкой")
 
 
 @dataclass(frozen=True)
-class RegistrationRequestPayload:
-    """Полезная нагрузка запроса регистрации (account.registration.request)."""
+class Instrument:
+    """Финансовый инструмент свечи."""
 
-    secretKey: str
-    accountId: str
-    accountName: str
-    groupId: str
-    strategyId: str
-    strategyName: str
-    serviceName: str
-    description: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class RegistrationResultPayload:
-    """Полезная нагрузка ответа платформы (account.registration.result)."""
-
-    secretKey: str
-    accountId: str
-    groupId: str
-    strategyId: str
-    serviceName: str
-    status: str
-    reason: str
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "RegistrationResultPayload":
-        return cls(
-            secretKey=data["secretKey"],
-            accountId=data["accountId"],
-            groupId=data["groupId"],
-            strategyId=data["strategyId"],
-            serviceName=data["serviceName"],
-            status=data["status"],
-            reason=data.get("reason", ""),
-        )
-
-
-@dataclass(frozen=True)
-class HeartbeatPayload:
-    """Полезная нагрузка сигнала состояния (account.service.heartbeat)."""
-
-    secretKey: str
-    accountId: str
-    groupId: str
-    strategyId: str
-    serviceName: str
-    instanceId: str
-    status: str
-    startedAt: str
-    sentAt: str
-    processedCandles: int
-    publishedRecommendations: int
-    lastProcessedSequenceNumber: int | None
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class InstrumentInfo:
     ticker: str
     figi: str = ""
     currency: str = "RUB"
-    lotSize: int = 1
+    lot_size: int = 1
+
+    def __post_init__(self) -> None:
+        _require_non_empty(self.ticker, "instrument.ticker")
+        if self.lot_size < 1:
+            raise DomainValidationError(
+                f"instrument.lot_size должен быть >= 1: {self.lot_size}"
+            )
 
 
 @dataclass(frozen=True)
-class CandleClosedPayload:
-    """Полезная нагрузка закрытой свечи (market.candle.closed)."""
+class Candle:
+    """Закрытая рыночная свеча в доменной модели."""
 
-    runId: str
-    groupId: str
-    instrument: InstrumentInfo
+    event_id: str
+    correlation_id: str
+    run_id: str
+    instrument: Instrument
     timeframe: str
-    sequenceNumber: int
-    candleTime: str
-    tradingDate: str
-    sessionPhase: str
-    open: str
-    high: str
-    low: str
-    close: str
+    sequence_number: int
+    candle_time: str
+    trading_date: str
+    session_phase: SessionPhase
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
     volume: int
-    isWarmup: bool = False
+    is_warmup: bool = False
+    group_id: str = "market"
 
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CandleClosedPayload":
-        inst_data = data.get("instrument", {})
-        instrument = InstrumentInfo(
-            ticker=inst_data.get("ticker", ""),
-            figi=inst_data.get("figi", ""),
-            currency=inst_data.get("currency", "RUB"),
-            lotSize=int(inst_data.get("lotSize", 1)),
-        )
-        return cls(
-            runId=data["runId"],
-            groupId=data.get("groupId", "market"),
-            instrument=instrument,
-            timeframe=data.get("timeframe", "1m"),
-            sequenceNumber=int(data["sequenceNumber"]),
-            candleTime=data.get("candleTime", ""),
-            tradingDate=data.get("tradingDate", ""),
-            sessionPhase=data.get("sessionPhase", "MAIN_SESSION"),
-            open=str(data["open"]),
-            high=str(data["high"]),
-            low=str(data["low"]),
-            close=str(data["close"]),
-            volume=int(data.get("volume", 0)),
-            isWarmup=bool(data.get("isWarmup", False)),
-        )
+    def __post_init__(self) -> None:
+        _require_non_empty(self.event_id, "event_id")
+        _require_non_empty(self.correlation_id, "correlation_id")
+        _require_non_empty(self.run_id, "run_id")
+
+        for name, price in (
+            ("open", self.open),
+            ("high", self.high),
+            ("low", self.low),
+            ("close", self.close),
+        ):
+            if not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
+                raise DomainValidationError(
+                    f"Цена {name} должна быть положительным конечным Decimal: {price}"
+                )
+
+        if self.high < self.low:
+            raise DomainValidationError(
+                f"Цена high ({self.high}) не может быть меньше low ({self.low})"
+            )
+
+        if self.volume < 0:
+            raise DomainValidationError(f"Объем volume не может быть < 0: {self.volume}")
 
 
 @dataclass(frozen=True)
-class RecommendationCreatedPayload:
-    """Полезная нагрузка торгового решения (strategy.recommendation.created)."""
+class Recommendation:
+    """Торговая рекомендация стратегии по конкретной свече."""
 
-    recommendationId: str
-    sourceEventId: str
-    runId: str
-    secretKey: str
-    strategyId: str
-    accountId: str
-    groupId: str
+    recommendation_id: str
+    source_event_id: str
+    correlation_id: str
+    run_id: str
+    strategy_id: str
+    account_id: str
+    group_id: str
     instrument: str
-    sequenceNumber: int
-    signal: str
+    sequence_number: int
+    signal: Signal
     confidence: float
-    suggestedQuantity: int
-    dataQuality: str
+    suggested_quantity: int
+    data_quality: DataQuality
     reason: str
-    processingTimeMs: int
+    processing_time_ms: int
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def __post_init__(self) -> None:
+        _require_non_empty(self.recommendation_id, "recommendation_id")
+        _require_non_empty(self.source_event_id, "source_event_id")
+        _require_non_empty(self.correlation_id, "correlation_id")
+        _require_non_empty(self.run_id, "run_id")
+        _require_non_empty(self.instrument, "instrument")
+
+        if not (0.0 <= self.confidence <= 1.0):
+            raise DomainValidationError(
+                f"confidence должен быть в диапазоне [0, 1]: {self.confidence}"
+            )
+        if self.suggested_quantity < 0:
+            raise DomainValidationError(
+                f"suggested_quantity не может быть < 0: {self.suggested_quantity}"
+            )
+        if self.processing_time_ms < 0:
+            raise DomainValidationError(
+                f"processing_time_ms не может быть < 0: {self.processing_time_ms}"
+            )
+
+
+@dataclass(frozen=True)
+class RegistrationResult:
+    """Результат регистрации сервиса на платформе."""
+
+    causation_id: str | None
+    correlation_id: str | None
+    account_id: str
+    group_id: str
+    strategy_id: str
+    service_name: str
+    status: RegistrationStatus
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Heartbeat:
+    """Снимок состояния сервиса для периодического сигнала платформе."""
+
+    account_id: str
+    group_id: str
+    strategy_id: str
+    service_name: str
+    instance_id: str
+    status: str
+    started_at: str
+    sent_at: str
+    processed_candles: int
+    published_recommendations: int
+    last_processed_sequence_number: int | None
+    metadata: dict[str, Any] = field(default_factory=dict)
