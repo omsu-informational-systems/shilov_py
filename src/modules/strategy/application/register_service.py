@@ -1,49 +1,59 @@
 import logging
 
-from src.config import AppConfig
-
-from ..core.entities import MessageEnvelope, RegistrationRequestPayload
-from ..ports.interfaces import MessagePublisherPort
+from src.modules.strategy.application.identity import ServiceIdentity
+from src.modules.strategy.application.ports import RegistrationPublisherPort
+from src.modules.strategy.core.entities import RegistrationResult, RegistrationStatus
 
 logger = logging.getLogger("strategy.registration")
 
 
 class RegisterServiceUseCase:
-    def __init__(self, publisher: MessagePublisherPort, config: AppConfig) -> None:
+    """Сценарий регистрации сервиса на платформе и обработки результата."""
+
+    def __init__(
+        self,
+        publisher: RegistrationPublisherPort,
+        identity: ServiceIdentity,
+    ) -> None:
         self.publisher = publisher
-        self.config = config
+        self.identity = identity
 
-    def execute(self) -> MessageEnvelope:
-        """Формирует и отправляет событие account.registration.request."""
-        payload = RegistrationRequestPayload(
-            secretKey=self.config.secret_key,  # Передается КЛЮЧ пары согласно обновленной документации
-            accountId=self.config.account_id,
-            accountName=self.config.account_name,
-            groupId=self.config.group_id,
-            strategyId=self.config.strategy_id,
-            strategyName="Momentum Strategy",
-            serviceName=self.config.service_name,
-            description="Импульсная стратегия студента",
-        )
-
-        envelope = MessageEnvelope(
-            eventType="account.registration.request",
-            producer=self.config.service_name,
-            payload=payload.to_dict(),
-        )
-
+    def send_request(self) -> str:
+        """Публикует запрос регистрации и возвращает его eventId."""
+        request_event_id = self.publisher.publish_registration_request(self.identity)
         logger.info(
             "event=sending_registration eventId=%s accountId=%s groupId=%s strategyId=%s",
-            envelope.eventId,
-            self.config.account_id,
-            self.config.group_id,
-            self.config.strategy_id,
+            request_event_id,
+            self.identity.account_id,
+            self.identity.group_id,
+            self.identity.strategy_id,
+        )
+        return request_event_id
+
+    def is_matching_result(
+        self, result: RegistrationResult, request_event_id: str
+    ) -> bool:
+        """Проверяет, относится ли ответ регистрации к текущему сервису."""
+        return (
+            result.causation_id == request_event_id
+            or result.account_id == self.identity.account_id
         )
 
-        self.publisher.publish(
-            topic=self.config.reg_request_topic,
-            key=self.config.service_name,
-            envelope=envelope,
-        )
+    def handle_result(self, result: RegistrationResult) -> bool:
+        """Фиксирует итог регистрации и возвращает True при подтверждении."""
+        if result.status == RegistrationStatus.REGISTERED:
+            logger.info(
+                'event=registration_confirmed accountId=%s status=%s reason="%s"',
+                result.account_id,
+                result.status.value,
+                result.reason,
+            )
+            return True
 
-        return envelope
+        logger.error(
+            'event=registration_rejected accountId=%s status=%s reason="%s"',
+            result.account_id,
+            result.status.value,
+            result.reason,
+        )
+        return False
