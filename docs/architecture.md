@@ -1,80 +1,81 @@
 # Архитектурные схемы сервиса (C4 Model)
 
 ## 1. Контекстная схема (System Context)
-Схема отражает место сервиса торговой стратегии в окружении платформы, пользователей и внешних систем, а также направление и назначение каждого взаимодействия.
+Место сервиса `momentum-strategy` среди пользователей и внешних систем.
 
 ```mermaid
-flowchart TB
-    Student["Разработчик / Оператор (Студент)"]
-    Teacher["Владелец платформы (Преподаватель)"]
-    
-    subgraph Infrastructure ["Внешняя инфраструктура"]
-        Service["Сервис торговой стратегии (momentum-strategy)"]
-        Kafka[("Брокер сообщений Apache Kafka")]
-        Platform["Преподавательская платформа"]
-        MarketProvider["Внешний поставщик рыночных данных"]
-    end
+flowchart LR
+    Student["Студент (Разработчик / Оператор)"]
+    Service["Сервис momentum-strategy"]
+    Kafka[("Apache Kafka (SASL_SSL)")]
+    Platform["Преподавательская платформа"]
+    Market["Поставщик рыночных данных"]
+    Teacher["Преподаватель"]
 
-    Student -- "Настраивает .env, запускает Docker, проверяет GET /health и логи" --> Service
-    Teacher -- "Управляет прогонами (replay), темами и портфелями через UI" --> Platform
-    MarketProvider -- "Поставляет исторические и текущие свечи" --> Platform
+    Student -- "Настройка .env, Docker, GET /health" --> Service
+    Service -- "Запрос регистрации, heartbeat, рекомендации" --> Kafka
+    Kafka -- "Статус регистрации, свечи, результаты сделок" --> Service
 
-    Service -- "1. Публикует запрос регистрации (account.registration.request)" --> Kafka
-    Service -- "2. Публикует пульс раз в 5 сек (account.service.heartbeat)" --> Kafka
-    Service -- "3. Публикует торговые сигналы (strategy.recommendation.created)" --> Kafka
-
-    Kafka -- "4. Доставляет результат регистрации (account.registration.result)" --> Service
-    Kafka -- "5. Доставляет закрытые свечи (market.candle.closed)" --> Service
-    Kafka -- "6. Доставляет результаты сделок (strategy.recommendation.result)" --> Service
-
-    Platform <-->|"Читает запросы/рекомендации, публикует свечи и расчеты портфелей"| Kafka
+    Kafka <--> Platform
+    Market -- "Исторические и текущие свечи" --> Platform
+    Teacher -- "Прогоны, темы и портфели (UI)" --> Platform
 ```
+
+### Каналы обмена через Kafka
+| Направление | Топик | Событие (`eventType`) | Назначение |
+|---|---|---|---|
+| Сервис -> Kafka | `account.registration.request` | `account.registration.request` | Регистрация студента, стратегии и сервиса |
+| Kafka -> Сервис | `account.registration.result` | `account.registration.result` | Подтверждение `REGISTERED` или отказ `REJECTED` |
+| Сервис -> Kafka | `account.service.heartbeat` | `account.service.heartbeat` | Пульс работоспособности каждые ~5 с |
+| Kafka -> Сервис | `CANDLE_TOPIC` | `market.candle.closed` | Входящий поток закрытых рыночных свечей |
+| Сервис -> Kafka | `strategy.recommendation.created` | `strategy.recommendation.created` | Исходящая торговая рекомендация (`BUY`/`SELL`/`HOLD`) |
+| Kafka -> Сервис | `strategy.recommendation.result` | `strategy.recommendation.result` | Результат исполнения и состояние портфеля |
 
 ---
 
 ## 2. Крупноузловая компонентная схема (Component Diagram)
-Внутренняя структура модульного монолита (DDD / Clean Architecture) с разделением зон ответственности и основных потоков данных.
+Модульная структура сервиса по принципам Чистой Архитектуры: зависимости направлены строго внутрь (`Adapters -> Application -> Core`).
 
 ```mermaid
-flowchart TB
-    subgraph External ["Внешняя среда"]
-        KafkaBroker[("Apache Kafka")]
-        Admin["Оператор / Мониторинг"]
-    end
+flowchart LR
+    Operator["Оператор / Docker"]
+    Kafka[("Apache Kafka")]
+    DB[("PostgreSQL (Задание 5, план)")]
 
-    subgraph App ["Контейнер сервиса: momentum-strategy (Python / FastAPI)"]
-        
-        subgraph Adapters ["Слой Adapters (Инфраструктура и ввод-вывод)"]
-            HttpHealth["FastAPI Health Controller (main.py)\nЗона ответственности: HTTP GET /health"]
-            KafkaWorker["KafkaAdapter (kafka_worker.py)\nЗона ответственности: SASL_SSL соединение, регистрация, heartbeat, чтение/запись топиков, ручной commit offset"]
-            StateStore["StateRepository (state_store.py)\nЗона ответственности: Хранение обработанных eventId (идемпотентность) и истории цен по (runId, ticker)"]
+    subgraph Service ["Сервис momentum-strategy (FastAPI)"]
+        subgraph Adapters ["Adapters (Ввод-вывод)"]
+            HttpHealth["HTTP Health (adapters/http/health.py)"]
+            KafkaWorker["Kafka Worker (adapters/kafka/worker.py)"]
+            KafkaPub["Kafka Publisher & Schemas (adapters/kafka/publisher.py, schemas.py)"]
         end
 
-        subgraph Ports ["Слой Ports (Интерфейсы)"]
-            PubPort["RecommendationPublisherPort"]
-            RepoPort["StrategyStateRepositoryPort"]
+        subgraph Application ["Application (Сценарии и порты)"]
+            UseCases["Use Cases & Ports (process_candle, register_service, send_heartbeat, ports, stats)"]
         end
 
-        subgraph Application ["Слой Application (Сценарии использования)"]
-            UseCase["ProcessCandleUseCase (use_cases.py)\nЗона ответственности: Координация проверки дублей, вызова ядра, замера processingTimeMs и отправки ответа"]
-        end
-
-        subgraph Core ["Слой Core / Domain (Предметная область)"]
-            DomainLogic["Strategy Logic & Entities (logic.py, entities.py)\nЗона ответственности: Сущности Candle/Recommendation и чистый расчет сигнала (HOLD / Momentum)"]
+        subgraph Core ["Core (Домен)"]
+            Domain["Сущности и правила (core/entities.py)"]
         end
     end
 
-    Admin -- "GET /health" --> HttpHealth
-    HttpHealth -- "Чтение статуса подключения" --> KafkaWorker
+    Operator -- "GET /health" --> HttpHealth
+    HttpHealth -. "Статус подключения" .-> KafkaWorker
 
-    KafkaBroker <-->|"SASL_SSL: События свечей, регистрации и рекомендаций"| KafkaWorker
-    KafkaWorker -- "Передает десериализованный объект Candle" --> UseCase
-    
-    UseCase -- "Проверка дубля eventId и чтение состояния" --> RepoPort
-    RepoPort -. "Реализует" .- StateStore
+    Kafka -- "События свечей и регистрации" --> KafkaWorker
+    KafkaWorker -- "Доменные объекты" --> UseCases
+    UseCases -- "Через порты" --> KafkaPub
+    KafkaPub -- "JSON-конверты" --> Kafka
 
-    UseCase -- "Расчет решения по свече" --> DomainLogic
-    
-    UseCase -- "Передача готового объекта Recommendation" --> PubPort
-    PubPort -. "Реализует" .- KafkaWorker
+    UseCases --> Domain
+    UseCases -. "План (Задание 5)" .-> DB
 ```
+
+### Зоны ответственности узлов
+| Компонент | Файлы | Зона ответственности |
+|---|---|---|
+| Точка сборки и конфиг | `src/main.py`, `src/config.py` | Загрузка `.env`, сборка зависимостей в `lifespan`, запуск и остановка воркера |
+| HTTP-адаптер | `adapters/http/health.py` | Неавторизованный эндпоинт `GET /health` |
+| Kafka-воркер и настройки | `adapters/kafka/worker.py`, `settings.py` | `SASL_SSL`-подключение, подписки, `poll()`, переподключение, ручной `commit` offset |
+| Kafka-паблишер и схемы | `adapters/kafka/publisher.py`, `schemas.py` | Единый `Producer`, Pydantic wire-схемы, валидация JSON, подстановка `secretKey` |
+| Сценарии и порты | `application/*.py` | Оркестрация регистрации, `heartbeat`, обработки свечей; абстрактные порты и `ServiceStats` |
+| Доменное ядро | `core/entities.py` | Чистые сущности (`Candle`, `Recommendation`, `Decimal`), перечисления и инварианты |
